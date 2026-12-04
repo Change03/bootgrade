@@ -313,15 +313,21 @@ export function parseDockerfile(text, { file = 'Dockerfile' } = {}) {
         ? stage.entrypoint.argv.length
         : (stage.entrypoint ? command.argv.length : 0);
       const partOf = (index) => (index < entrypointTokens ? 'ENTRYPOINT' : 'CMD');
+      // A shell-wrapped command (`sh -c "java ..."`) is re-tokenized, so the
+      // token index no longer maps to the instruction that wrote it; every flag
+      // of such a command belongs to the instruction that starts it.
+      const tokenLine = (index) => (parsed.argv.length === resolvedArgv.length
+        ? command.lineOfToken(index)
+        : command.lineOfToken(0));
       stage.systemProperties = parsed.systemProperties.map((property) => ({
         ...property,
         part: partOf(property.index),
-        line: command.lineOfToken(property.index),
+        line: tokenLine(property.index),
       }));
       stage.applicationArguments = parsed.applicationArguments.map((argument) => ({
         ...argument,
         part: partOf(argument.index),
-        line: command.lineOfToken(argument.index),
+        line: tokenLine(argument.index),
       }));
       // Tokens that are nothing but a reference (`${JAVA_OPTS}`) hide an unknown
       // set of flags; a `-Dkey=${VAR}` value is read and marked dynamic instead.

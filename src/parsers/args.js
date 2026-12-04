@@ -137,6 +137,25 @@ function executableIndex(tokens) {
   return index === -1 ? 0 : index;
 }
 
+/**
+ * Unwrap `sh -c "exec java ... "`, which several base-image templates use to
+ * expand `$JAVA_OPTS` before starting the JVM. The script string is tokenized
+ * again, so a `$JAVA_OPTS` in it still surfaces as an unreadable token.
+ */
+function unwrapShell(argv) {
+  const shellIndex = argv.findIndex((token) => /(^|\/)(sh|bash|ash|dash|zsh)$/.test(token));
+  if (shellIndex === -1) return null;
+  const after = argv.slice(shellIndex + 1);
+  const commandIndex = after.findIndex((token) => /^-[a-z]*c$/.test(token));
+  if (commandIndex === -1) return null;
+  const script = after[commandIndex + 1];
+  if (!script) return null;
+  const tokens = tokenize(script).filter((token) => token !== 'exec');
+  if (tokens.length === 0) return null;
+  if (!tokens.some((token) => /(^|\/)(java|javaw|jshell)$/i.test(token)) && !/\.jar$/i.test(tokens.join(' '))) return null;
+  return tokens;
+}
+
 function mainClassIndex(tokens, from) {
   const CLASS_NAME = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+$/;
   for (let index = from; index < tokens.length; index += 1) {
@@ -211,7 +230,8 @@ export function splitJavaCommand(command) {
  * }}
  */
 export function parseJavaCommand(command, { file = null, line = null, origin = null, layer = null } = {}) {
-  const split = splitJavaCommand(command);
+  const rawArgv = Array.isArray(command) ? command.map((token) => String(token)) : tokenize(command);
+  const split = splitJavaCommand(unwrapShell(rawArgv) ?? rawArgv);
   const meta = { file, line, origin };
   const systemProperties = readSystemProperties(split.jvmTokens, split.jvmOffset).map((property) => ({
     ...property,
