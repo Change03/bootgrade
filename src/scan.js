@@ -80,8 +80,6 @@ function isApplicationService(service, { names }) {
   return false;
 }
 
-/** Turn a parsed command into the assignment records the config engine takes. */
-
 /**
  * @param {string} rootPath
  * @param {{profile?: string, ignore?: string[], maxJavaFiles?: number}} [options]
