@@ -1,0 +1,31 @@
+{
+  "name": "bootgrade",
+  "version": "1.0.0",
+  "description": "Free production configuration audit for Spring Boot: the effective-config scanner and 14 rules.",
+  "type": "module",
+  "bin": {
+    "bootgrade": "bin/bootgrade.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "scan": "node bin/bootgrade.js scan"
+  },
+  "keywords": [
+    "spring-boot",
+    "audit",
+    "configuration",
+    "production-readiness",
+    "cli"
+  ],
+  "author": "Minchang Hwang",
+  "license": "MIT",
+  "private": false
+}
