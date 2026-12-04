@@ -1,6 +1,6 @@
 {
   "name": "bootgrade",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Free production configuration audit for Spring Boot: the effective-config scanner and 14 rules.",
   "type": "module",
   "bin": {

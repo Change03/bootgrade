@@ -7,6 +7,7 @@
  * value that the deployment already overrides.
  */
 import { parseYaml } from './yaml.js';
+import { tokenize } from './args.js';
 
 export function mapGet(node, key) {
   if (!node || node.type !== 'map') return null;
@@ -63,6 +64,31 @@ function dependsOnOf(node) {
 }
 
 /**
+ * A compose `command`/`entrypoint` is a string (run through `sh -c`) or a
+ * list. Both can carry `-D` and `--key=value` flags, so keep the tokens and
+ * the line each came from.
+ */
+function commandSpec(entry) {
+  if (!entry) return null;
+  const node = entry.node;
+  if (node?.type === 'seq') {
+    const items = seqValues(node);
+    const argv = items.map((item) => item.value).filter((value) => value !== null);
+    if (argv.length === 0) return null;
+    return { text: argv.join(' '), argv, form: 'exec', line: items[0].line, keyLine: entry.line };
+  }
+  const text = scalarValue(node);
+  if (text === null || text === '') return null;
+  return { text, argv: null, form: 'shell', line: entry.line, keyLine: entry.line };
+}
+
+/** The argv a compose service starts with, resolving a shell string to tokens. */
+export function serviceArgv(spec) {
+  if (!spec) return [];
+  return spec.argv ?? tokenize(spec.text);
+}
+
+/**
  * @returns {{services: Array<object>, envAssignments: Array<object>, warnings: Array}}
  */
 export function parseCompose(text, { file = 'docker-compose.yml' } = {}) {
@@ -101,6 +127,9 @@ export function parseCompose(text, { file = 'docker-compose.yml' } = {}) {
       memoryLimit: scalarValue(mapGet(limitsNode, 'memory')?.node),
       cpuLimit: scalarValue(mapGet(limitsNode, 'cpus')?.node),
       command: scalarValue(mapGet(service, 'command')?.node),
+      commandSpec: commandSpec(mapGet(service, 'command')),
+      entrypoint: scalarValue(mapGet(service, 'entrypoint')?.node),
+      entrypointSpec: commandSpec(mapGet(service, 'entrypoint')),
       dependsOn: dependsOnOf(mapGet(service, 'depends_on')?.node),
     });
   }
@@ -108,7 +137,7 @@ export function parseCompose(text, { file = 'docker-compose.yml' } = {}) {
   const envAssignments = [];
   for (const service of services) {
     for (const assignment of service.environment) {
-      envAssignments.push({ ...assignment, file, source: 'compose' });
+      envAssignments.push({ ...assignment, file, source: 'compose', service: service.name });
     }
   }
   return { services, envAssignments, warnings };

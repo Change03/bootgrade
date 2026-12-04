@@ -2,21 +2,32 @@
  * Builds the *effective* Spring Boot configuration for one target profile.
  *
  * This is Bootgrade's core idea: a setting only matters if it survives the
- * whole Spring Boot configuration chain. We merge, in increasing precedence:
+ * whole Spring Boot configuration chain. We merge, in increasing precedence
+ * (the order Spring Boot documents for externalized configuration):
  *
  *   1. base `application.properties` / `.xml` / `.yml` / `.yaml`
- *   2. `application-{profile}.*` files and `#---` documents scoped with
- *      `spring.config.activate.on-profile`
- *   3. environment keys found in `.env` files, `docker-compose` services and
- *      Kubernetes ConfigMaps, mapped back to properties the way Spring's
- *      relaxed binding does it
+ *   2. `#---` documents scoped with `spring.config.activate.on-profile`
+ *   3. `application-{profile}.*` files
+ *   4. `ENV` baked into the image (Dockerfile): OS environment variables
+ *   5. `.env` files and compose `env_file`
+ *   6. compose `environment`
+ *   7. Kubernetes `ConfigMap` / `Secret` / container `env`
+ *   8. JVM system properties: `-Dkey=value` in a Dockerfile `ENTRYPOINT`/`CMD`,
+ *      a compose `command`, or `JAVA_TOOL_OPTIONS`
+ *   9. command-line arguments: `--key=value` in the same places
  *
  * Every value keeps the file and line it came from, plus the values it
  * overrode, so a finding can say "set at application.yml:41, overridden by
  * docker-compose.yml:22" instead of guessing.
+ *
+ * Values that only exist at runtime — `${DB_PASSWORD}`, `$JAVA_OPTS`, a value
+ * from a secret manager — are never guessed. A key set *only* by such a value
+ * is marked `dynamic` and value checks skip it; a known value that a dynamic
+ * higher layer sets is marked `shadowed`, and findings say so.
  */
 import { parseProperties } from './parsers/properties.js';
 import { readYamlEntries } from './parsers/yaml.js';
+import { isShellExpression } from './parsers/args.js';
 
 /** Spring accepts `ddl-auto`, `ddlAuto` and `DDL_AUTO` for the same key. */
 export function normalizeKey(key) {
@@ -35,6 +46,81 @@ export function envNameToKey(name) {
 
 export function isEnvLikeName(name) {
   return /^[A-Z][A-Z0-9_]*$/.test(name);
+}
+
+/** Layers in precedence order, lowest first. */
+export const LAYERS = [
+  'base',
+  'doc-profile',
+  'file-profile',
+  'dockerfile-env',
+  'env',
+  'compose',
+  'k8s',
+  'system-property',
+  'command-line',
+];
+
+const LAYER_LABEL = {
+  base: 'application files',
+  'doc-profile': '#--- profile documents',
+  'file-profile': 'profile files',
+  'dockerfile-env': 'Dockerfile ENV',
+  env: '.env files',
+  compose: 'compose environment',
+  k8s: 'ConfigMap/Secret env',
+  'system-property': 'JVM system properties (-D)',
+  'command-line': 'command-line arguments (--)',
+};
+
+/** Deployment layers: values set outside the repository's config files. */
+export const DEPLOY_LAYERS = new Set(['dockerfile-env', 'env', 'compose', 'k8s', 'system-property', 'command-line']);
+
+/**
+ * Keys Bootgrade tracks. A `${...}` in `MYSQL_ROOT_PASSWORD` or `PATH` is not
+ * a Spring Boot property, so it is not reported as a runtime-known value.
+ */
+const SPRING_NAMESPACE = /^(spring|server|management|logging|springdoc|actuator)(\.|$)/;
+
+export function isSpringPropertyKey(key) {
+  return SPRING_NAMESPACE.test(normalizeKey(key));
+}
+
+const LAYER_SHORT = {
+  base: 'files',
+  'doc-profile': '#--- docs',
+  'file-profile': 'profile files',
+  'dockerfile-env': 'image ENV',
+  env: '.env',
+  compose: 'compose',
+  k8s: 'k8s env',
+  'system-property': '-D',
+  'command-line': '--args',
+};
+
+function layerRank(layer) {
+  const index = LAYERS.indexOf(layer);
+  return index === -1 ? 0 : index;
+}
+
+export function layerLabel(layer) {
+  return LAYER_LABEL[layer] ?? layer;
+}
+
+export function layerShortLabel(layer) {
+  return LAYER_SHORT[layer] ?? layer;
+}
+
+/** The layer an environment-style assignment belongs to. */
+export function layerForSource(source) {
+  switch (source) {
+    case 'dockerfile': return 'dockerfile-env';
+    case 'compose': return 'compose';
+    case 'k8s': return 'k8s';
+    case 'system-property': return 'system-property';
+    case 'command-line': return 'command-line';
+    default: return 'env';
+  }
 }
 
 function toValue(entry) {
@@ -121,6 +207,64 @@ export class ConfigModel {
     return Boolean(entry && entry.overridden.length > 0);
   }
 
+  /** True when the only value for this key is knowable at runtime, not here. */
+  isDynamic(key) {
+    const entry = this.get(key);
+    return Boolean(entry && entry.dynamic);
+  }
+
+  /** True when a deploy-time value sets this key but cannot be read statically. */
+  isShadowed(key) {
+    const entry = this.get(key);
+    return Boolean(entry && entry.shadowed);
+  }
+
+  /** Keys whose effective value only exists at runtime. */
+  dynamicSettings() {
+    const list = [];
+    for (const entry of this.entries.values()) {
+      if (!entry.dynamic) continue;
+      list.push({
+        key: entry.key,
+        path: entry.path,
+        value: entry.value,
+        file: entry.file,
+        line: entry.line,
+        layer: entry.layer,
+        origin: entry.origin ?? null,
+      });
+    }
+    return list;
+  }
+
+  /** Known values that a dynamic deploy-time value also sets. */
+  shadowedSettings() {
+    const list = [];
+    for (const entry of this.entries.values()) {
+      if (!entry.shadowed) continue;
+      list.push({
+        key: entry.key,
+        path: entry.path,
+        value: entry.value,
+        file: entry.file,
+        line: entry.line,
+        layer: entry.layer,
+        overrides: entry.dynamicOverrides ?? [],
+      });
+    }
+    return list;
+  }
+
+  /** The layers that actually set something, lowest precedence first. */
+  layers() {
+    const present = new Set();
+    for (const entry of this.entries.values()) present.add(entry.layer);
+    for (const entry of this.entries.values()) {
+      for (const item of entry.overridden) present.add(item.layer);
+    }
+    return LAYERS.filter((layer) => present.has(layer));
+  }
+
   /** A copy with every key starting with `prefix` removed. */
   withoutPrefix(prefix) {
     const normalized = normalizeKey(prefix);
@@ -129,18 +273,6 @@ export class ConfigModel {
       if (key !== normalized && !key.startsWith(`${normalized}.`)) entries.set(key, entry);
     }
     return new ConfigModel({ ...this, entries });
-  }
-}
-
-function layerRank(layer) {
-  switch (layer) {
-    case 'base': return 0;
-    case 'doc-profile': return 1;
-    case 'file-profile': return 2;
-    case 'env': return 3;
-    case 'compose': return 4;
-    case 'k8s': return 5;
-    default: return 0;
   }
 }
 
@@ -159,7 +291,8 @@ function matchesProfile(scope, profiles) {
  *   Config documents in load order (base files first).
  * @param {string} options.profile Target profile, e.g. `prod`.
  * @param {Array<{name: string, value: string, file: string, line: number, source: string}>} [options.env]
- *   Environment assignments collected from .env files, compose and ConfigMaps.
+ *   Assignments collected from .env files, Dockerfile ENV, compose, ConfigMaps,
+ *   `-D` system properties and `--` arguments.
  */
 export function resolveConfig({ files, profile = 'prod', env = [] }) {
   const warnings = [];
@@ -174,37 +307,55 @@ export function resolveConfig({ files, profile = 'prod', env = [] }) {
 
   const apply = (record) => {
     const rank = layerRank(record.layer);
-    const key = record.key ?? normalizeKey(record.path);
+    const key = record.key ?? (record.propertyName ? normalizeKey(record.propertyName) : normalizeKey(record.path ?? record.name));
     const previous = entries.get(key);
     const value = toValue(record);
-    if (!previous) {
-      entries.set(key, {
-        key,
-        path: record.path,
-        value,
-        type: record.type,
-        file: record.file,
-        line: record.line,
-        layer: record.layer,
-        overridden: [],
-      });
-      return;
-    }
-    if (rank < layerRank(previous.layer)) {
-      previous.overridden.push({ value, file: record.file, line: record.line, layer: record.layer });
-      return;
-    }
-    entries.set(key, {
+    const dynamic = Boolean(record.dynamic);
+    const base = {
       key,
-      path: record.path,
+      path: record.path ?? record.name,
       value,
-      type: record.type,
+      type: record.type ?? 'string',
       file: record.file,
       line: record.line,
       layer: record.layer,
+      origin: record.origin ?? null,
+      dynamic,
+      shadowed: false,
+      dynamicOverrides: [],
+      overridden: [],
+    };
+    if (!previous) {
+      entries.set(key, base);
+      return;
+    }
+    const previousRank = layerRank(previous.layer);
+    if (rank < previousRank) {
+      previous.overridden.push({ value, file: record.file, line: record.line, layer: record.layer, dynamic });
+      return;
+    }
+    if (dynamic && !previous.dynamic) {
+      // The deployment sets this key to something only known at runtime, so the
+      // value in the repository is not necessarily the one in effect. Keep the
+      // known value as the effective one (rules still see it) and record that
+      // it is shadowed, instead of inventing the runtime value.
+      previous.overridden.push({ value, file: record.file, line: record.line, layer: record.layer, dynamic: true });
+      previous.shadowed = true;
+      previous.dynamicOverrides.push({
+        value,
+        path: base.path,
+        file: record.file,
+        line: record.line,
+        layer: record.layer,
+        origin: base.origin,
+      });
+      return;
+    }
+    entries.set(key, {
+      ...base,
       overridden: [
         ...previous.overridden,
-        { value: previous.value, file: previous.file, line: previous.line, layer: previous.layer },
+        { value: previous.value, file: previous.file, line: previous.line, layer: previous.layer, dynamic: previous.dynamic },
       ],
     });
   };
@@ -238,19 +389,31 @@ export function resolveConfig({ files, profile = 'prod', env = [] }) {
   }
 
   // Environment values win over every file, exactly as they do at runtime.
+  // Index them first so a value can be resolved against another one
+  // (`SPRING_DATASOURCE_URL=jdbc:...:${DB_PORT}`).
   const envIndex = new Map();
   for (const assignment of env) {
     if (!assignment || !assignment.name) continue;
     envIndex.set(assignment.name, assignment);
-    const key = envNameToKey(assignment.name);
+  }
+  for (const assignment of env) {
+    if (!assignment || !assignment.name) continue;
+    const layer = layerForSource(assignment.source);
+    const propertyName = assignment.propertyName
+      ?? (isEnvLikeName(assignment.name) ? envNameToKey(assignment.name) : assignment.name);
+    const key = normalizeKey(propertyName);
+    const unknowable = Boolean(assignment.dynamic) || isDynamicExpression(assignment.value, envIndex);
     apply({
       key,
       path: assignment.name,
+      propertyName,
       value: assignment.value,
       type: 'string',
       file: assignment.file,
       line: assignment.line,
-      layer: assignment.source === 'k8s' ? 'k8s' : assignment.source === 'compose' ? 'compose' : 'env',
+      layer,
+      origin: assignment.origin ?? null,
+      dynamic: unknowable,
     });
   }
 
@@ -268,11 +431,20 @@ export function resolveConfig({ files, profile = 'prod', env = [] }) {
     }
   }
 
-  // Resolve ${PLACEHOLDER:default} through the collected environment names.
+  // Resolve ${PLACEHOLDER:default} / $NAME through the collected assignments.
   for (const entry of entries.values()) {
     const text = asString(entry.value);
-    if (!text || !text.includes('${')) continue;
-    entry.resolved = resolvePlaceholders(text, envIndex);
+    if (!text || !(text.includes('${') || /\$[A-Za-z_]/.test(text))) continue;
+    const resolved = resolvePlaceholders(text, envIndex);
+    entry.resolved = resolved;
+    if (resolved.unresolved === 0 && resolved.value !== text) entry.resolvedValue = resolved.value;
+    if (entry.dynamic && DEPLOY_LAYERS.has(entry.layer) && isSpringPropertyKey(entry.key)) {
+      warnings.push({
+        file: entry.file,
+        line: entry.line,
+        message: `${entry.path}: the value set by ${layerLabel(entry.layer)} is only known at runtime (${text}); value checks skip it`,
+      });
+    }
   }
 
   return new ConfigModel({
@@ -286,15 +458,38 @@ export function resolveConfig({ files, profile = 'prod', env = [] }) {
 }
 
 /**
- * Resolve `${VAR}` / `${VAR:default}` against known environment assignments.
+ * True when a value cannot be known before the process starts: an unresolved
+ * `${...}` / `$NAME`, or a shell command substitution.
+ */
+export function isDynamicExpression(text, envIndex = new Map()) {
+  if (text === null || text === undefined) return false;
+  const value = String(text);
+  if (isShellExpression(value)) return true;
+  const resolved = resolvePlaceholders(value, envIndex);
+  if (resolved.unresolved > 0) return true;
+  return /\$\{|\$[A-Za-z_]/.test(resolved.value);
+}
+
+/**
+ * Resolve `${VAR}` / `${VAR:default}` / `$VAR` against known assignments.
  * Unknown names are kept verbatim and marked unresolved, never invented.
  */
 export function resolvePlaceholders(text, envIndex = new Map()) {
   let unresolved = 0;
-  const value = String(text).replace(/\$\{([^}:]+)(?::([^}]*))?\}/g, (match, name, fallback) => {
+  const lookup = (name) => {
     const assignment = envIndex.get(name);
-    if (assignment && assignment.value !== undefined) return assignment.value;
+    if (assignment && assignment.value !== undefined && assignment.value !== null) return String(assignment.value);
+    return null;
+  };
+  const value = String(text).replace(/\$\{([^}:]+)(?::([^}]*))?\}/g, (match, name, fallback) => {
+    const known = lookup(name);
+    if (known !== null) return known;
     if (fallback !== undefined && fallback !== '') return fallback;
+    unresolved += 1;
+    return match;
+  }).replace(/(^|[^$\\])\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, prefix, name) => {
+    const known = lookup(name);
+    if (known !== null) return `${prefix}${known}`;
     unresolved += 1;
     return match;
   });

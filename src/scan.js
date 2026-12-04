@@ -11,7 +11,8 @@ import { resolveConfig } from './config.js';
 import { parsePom } from './parsers/pom.js';
 import { parseGradle } from './parsers/gradle.js';
 import { parseDockerfile } from './parsers/dockerfile.js';
-import { parseCompose, parseManifest } from './parsers/compose.js';
+import { parseCompose, parseManifest, serviceArgv } from './parsers/compose.js';
+import { parseJavaCommand, readToolOptions, TOOL_OPTION_VARIABLES } from './parsers/args.js';
 import { analyzeJavaFile } from './java-scan.js';
 import { isDirectory, isFile, readText, relativePath, walkFiles } from './util.js';
 
@@ -64,6 +65,24 @@ function collectDependencies(pom, gradle) {
 }
 
 /**
+ * Which compose services run *this* application? Only those flags describe the
+ * app's configuration; `command: mysqld --character-set-server=utf8mb4` on the
+ * database service is not a Spring property source.
+ */
+function isApplicationService(service, { names }) {
+  if (service.build) return true;
+  const texts = [service.image, service.commandSpec?.text, service.entrypointSpec?.text].filter(Boolean);
+  if (texts.some((text) => /java\b|\.jar\b/i.test(text))) return true;
+  if (service.image && names.some((name) => name && service.image.includes(name))) return true;
+  // A service that exports Spring keys is configuring a Spring application even
+  // when the image name does not say so.
+  if (service.environment.some((assignment) => /^(SPRING_|SERVER_|MANAGEMENT_|LOGGING_|SPRINGDOC_)/.test(assignment.name))) return true;
+  return false;
+}
+
+/** Turn a parsed command into the assignment records the config engine takes. */
+
+/**
  * @param {string} rootPath
  * @param {{profile?: string, ignore?: string[], maxJavaFiles?: number}} [options]
  */
@@ -86,6 +105,8 @@ export function scanProject(rootPath, { profile = 'prod', ignore = [], maxJavaFi
   if (!pom && gradles.length === 0) {
     warnings.push({ file: '.', message: 'no pom.xml or build.gradle found; build-level rules are skipped' });
   }
+  // Names that identify the application in an image reference or a compose service.
+  const applicationNames = [pom?.artifactId, ...gradles.map((gradle) => gradle.rootProjectName)].filter(Boolean);
 
   // ---- configuration files -------------------------------------------
   const configFiles = [];
@@ -134,6 +155,7 @@ export function scanProject(rootPath, { profile = 'prod', ignore = [], maxJavaFi
 
   const composeFiles = [];
   const services = [];
+  const appServices = [];
   for (const file of allFiles) {
     const rel = relativePath(root, file);
     const base = path.basename(file);
@@ -141,8 +163,12 @@ export function scanProject(rootPath, { profile = 'prod', ignore = [], maxJavaFi
     const parsed = parseCompose(readText(file), { file: rel });
     composeFiles.push({ file: rel, services: parsed.services });
     services.push(...parsed.services);
-    envAssignments.push(...parsed.envAssignments);
     for (const service of parsed.services) {
+      // Environment on the database or cache service is not this application's
+      // configuration, so it does not enter the resolved model at all.
+      if (!isApplicationService(service, { names: applicationNames })) continue;
+      appServices.push(service);
+      envAssignments.push(...parsed.envAssignments.filter((assignment) => assignment.service === service.name));
       for (const envFile of service.envFiles) {
         const resolved = path.resolve(path.dirname(file), envFile.path);
         if (!isFile(resolved)) continue;
@@ -179,6 +205,131 @@ export function scanProject(rootPath, { profile = 'prod', ignore = [], maxJavaFi
     dockerfiles.push(parseDockerfile(readText(file), { file: rel }));
   }
 
+  // What the image bakes in beats every file in the repository: `ENV` is an OS
+  // environment variable, `ENTRYPOINT`/`CMD` carry `-D` and `--` flags.
+  // A compose `command:` replaces the image's CMD, and `entrypoint:` replaces
+  // its ENTRYPOINT. Flags from the replaced instruction never reach the process.
+  const replacedParts = new Set();
+  for (const service of appServices) {
+    if (service.commandSpec) replacedParts.add('CMD');
+    if (service.entrypointSpec) replacedParts.add('ENTRYPOINT');
+  }
+  for (const dockerfile of dockerfiles) {
+    for (const assignment of dockerfile.envAssignments) {
+      envAssignments.push({
+        name: assignment.name,
+        value: assignment.value,
+        file: dockerfile.file,
+        line: assignment.line,
+        source: 'dockerfile',
+        origin: 'ENV',
+        dynamic: assignment.dynamic,
+      });
+    }
+    for (const assignment of dockerfile.systemProperties ?? []) {
+      if (replacedParts.has(assignment.part)) continue;
+      envAssignments.push({
+        name: assignment.name,
+        value: assignment.value,
+        file: dockerfile.file,
+        line: assignment.line,
+        source: 'system-property',
+        origin: assignment.part ?? 'ENTRYPOINT',
+      });
+    }
+    for (const assignment of dockerfile.applicationArguments ?? []) {
+      if (replacedParts.has(assignment.part)) continue;
+      envAssignments.push({
+        name: assignment.name,
+        value: assignment.value,
+        file: dockerfile.file,
+        line: assignment.line,
+        source: 'command-line',
+        origin: assignment.part ?? 'ENTRYPOINT',
+      });
+    }
+    for (const property of dockerfile.toolOptions ?? []) {
+      envAssignments.push({
+        name: property.name,
+        value: property.value,
+        file: dockerfile.file,
+        line: property.line,
+        source: 'system-property',
+        origin: property.origin ?? 'JAVA_TOOL_OPTIONS',
+      });
+    }
+    for (const token of dockerfile.unreadableOptions ?? []) {
+      warnings.push({
+        file: dockerfile.file,
+        line: dockerfile.entrypointLine,
+        message: `${token} in the start command expands to flags Bootgrade cannot read statically; -D and -- flags passed there are not part of the effective configuration`,
+      });
+    }
+  }
+
+  // A compose `command`/`entrypoint` on the application service is the same two
+  // layers again, and it overrides what the image declares.
+  for (const service of appServices) {
+    const entrypoint = service.entrypointSpec;
+    const command = service.commandSpec;
+    if (!entrypoint && !command) continue;
+    // `entrypoint:` replaces the image's ENTRYPOINT; `command:` replaces CMD.
+    for (const spec of [entrypoint, command]) {
+      if (!spec) continue;
+      const argv = serviceArgv(spec);
+      const parsed = parseJavaCommand(argv, { file: service.file, line: spec.line });
+      for (const property of parsed.systemProperties) {
+        envAssignments.push({
+          name: property.name,
+          value: property.value,
+          file: service.file,
+          line: spec.line,
+          source: 'system-property',
+          origin: `compose ${service.name} ${entrypoint && spec === entrypoint ? 'entrypoint' : 'command'}`,
+        });
+      }
+      for (const argument of parsed.applicationArguments) {
+        envAssignments.push({
+          name: argument.name,
+          value: argument.value,
+          file: service.file,
+          line: spec.line,
+          source: 'command-line',
+          origin: `compose ${service.name} ${entrypoint && spec === entrypoint ? 'entrypoint' : 'command'}`,
+        });
+      }
+      for (const token of parsed.unreadable) {
+        warnings.push({
+          file: service.file,
+          line: spec.line,
+          message: `${token} in the compose command expands to flags Bootgrade cannot read statically; -D and -- flags passed there are not part of the effective configuration`,
+        });
+      }
+    }
+  }
+
+  // `JAVA_TOOL_OPTIONS` in a compose environment is a JVM option list too.
+  for (const service of appServices) {
+    for (const assignment of service.environment) {
+      if (!TOOL_OPTION_VARIABLES.has(assignment.name)) continue;
+      const { systemProperties } = readToolOptions(assignment.value ?? '', {
+        file: service.file,
+        line: assignment.line,
+        origin: assignment.name,
+      });
+      for (const property of systemProperties) {
+        envAssignments.push({
+          name: property.name,
+          value: property.value,
+          file: service.file,
+          line: assignment.line,
+          source: 'system-property',
+          origin: assignment.name,
+        });
+      }
+    }
+  }
+
   // ---- Java sources ----------------------------------------------------
   const javaFiles = [];
   for (const file of allFiles) {
@@ -205,6 +356,21 @@ export function scanProject(rootPath, { profile = 'prod', ignore = [], maxJavaFi
   });
   warnings.push(...config.warnings);
 
+  // A deployment that activates another profile than the one being audited is
+  // the classic "we scanned prod, the container runs dev" gap.
+  const activated = config.string('spring.profiles.active');
+  if (activated && !config.isDynamic('spring.profiles.active')) {
+    const active = String(activated).split(',').map((item) => item.trim()).filter(Boolean);
+    if (active.length > 0 && !active.some((name) => profile.split(',').map((item) => item.trim()).includes(name))) {
+      const entry = config.get('spring.profiles.active');
+      warnings.push({
+        file: entry.file,
+        line: entry.line,
+        message: `the deployment activates profile \`${active.join(',')}\` (${entry.file}:${entry.line}), not the audited \`${profile}\` — run with --profile ${active[0]} to see what the container resolves`,
+      });
+    }
+  }
+
   const dependencies = collectDependencies(pom, gradles);
   const dependencyIds = new Set(dependencies.map((dependency) => dependency.artifactId).filter(Boolean));
   const bootVersion = pom?.bootVersion ?? gradles.find((gradle) => gradle.bootVersion)?.bootVersion ?? null;
@@ -218,6 +384,9 @@ export function scanProject(rootPath, { profile = 'prod', ignore = [], maxJavaFi
     gradles,
     configFiles: configFiles.map(({ text, ...rest }) => rest),
     config,
+    configLayers: config.layers(),
+    dynamicSettings: config.dynamicSettings(),
+    shadowedSettings: config.shadowedSettings(),
     envFiles,
     envAssignments,
     composeFiles,

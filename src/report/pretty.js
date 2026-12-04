@@ -4,6 +4,7 @@
  */
 import { makeColors, plural, SEVERITY_COLOR } from '../util.js';
 import { topFixes } from '../engine.js';
+import { layerShortLabel } from '../config.js';
 
 const SEVERITY_LABEL = {
   critical: 'CRITICAL',
@@ -40,6 +41,18 @@ export function renderPretty(audit, ctx, { color = true, version = '1.0.0', show
     ctx.javaFiles.length ? `${ctx.javaFiles.length} Java ${plural(ctx.javaFiles.length, 'file')}` : null,
   ].filter(Boolean);
   lines.push(c.gray(inventory.join(' · ')));
+  const deployedLayers = (ctx.configLayers ?? []).filter((layer) => !['base', 'doc-profile', 'file-profile'].includes(layer));
+  if (deployedLayers.length > 0) {
+    lines.push(c.gray(`resolved through ${(ctx.configLayers ?? []).map(layerShortLabel).join(' → ')}`));
+  }
+  const dynamicCount = (ctx.dynamicSettings ?? []).length;
+  const shadowedCount = (ctx.shadowedSettings ?? []).length;
+  if (dynamicCount > 0 || shadowedCount > 0) {
+    const parts = [];
+    if (dynamicCount > 0) parts.push(`${dynamicCount} ${plural(dynamicCount, 'value')} only known at runtime`);
+    if (shadowedCount > 0) parts.push(`${shadowedCount} ${plural(shadowedCount, 'value')} also set at deploy time`);
+    lines.push(c.gray(`${parts.join(' · ')} (--format json for the list)`));
+  }
   lines.push('');
 
   const verdict = summary.decision === 'pass' ? c.green(c.bold('PASS')) : c.red(c.bold('FAIL'));

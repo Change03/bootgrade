@@ -2,7 +2,7 @@
 
 Everything below is about one question: **is this Spring Boot application safe to deploy with the configuration it has right now?**
 
-Version 1.0.0 · 58 rules · Node 18+ · runs offline
+Version 1.1.0 · 58 rules · Node 18+ · runs offline
 
 ---
 
@@ -29,7 +29,12 @@ Spring Boot resolves configuration in layers. Later layers win:
 | 1 | base files | `application.yml`, `application.properties` |
 | 2 | profile documents | `#---` with `spring.config.activate.on-profile: prod` |
 | 3 | profile files | `application-prod.yml` |
-| 4 | environment | `SPRING_*` from `.env`, compose, ConfigMap |
+| 4 | image environment | `ENV SPRING_JPA_SHOW_SQL=false` in the Dockerfile |
+| 5 | env files | `.env`, compose `env_file` |
+| 6 | compose environment | `environment:` on the application service |
+| 7 | orchestration environment | ConfigMap, Secret, container `env:` |
+| 8 | JVM system properties | `-Dspring.datasource.url=...` in `ENTRYPOINT`/`CMD`, a compose `command`, or `JAVA_TOOL_OPTIONS` |
+| 9 | command-line arguments | `--spring.profiles.active=prod` in the same places |
 
 Within one layer, Bootgrade loads `application.properties` before `application.yml`, so YAML wins when both exist in the same directory — matching Spring's own file extension order.
 
@@ -41,6 +46,33 @@ MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE  →  management.endpoints.web.exposur
 ```
 
 The same transformation makes `${DB_PASSWORD}` placeholders resolvable when the deployment defines `DB_PASSWORD` — if it does not, the finding says *unresolved* rather than guessing a value.
+
+### Reading the start command
+
+A container does not run your YAML; it runs an argv. Bootgrade reads that argv from the places it is written:
+
+```
+FROM eclipse-temurin:21-jre-jammy
+ARG PROFILE=prod
+ENV SPRING_PROFILES_ACTIVE=${PROFILE} SPRING_JPA_SHOW_SQL=false
+ENTRYPOINT ["java", "-Dspring.datasource.hikari.maximum-pool-size=24", "-jar", "/app/app.jar"]
+CMD ["--server.tomcat.threads.max=200"]
+```
+
+* `ENV` becomes an environment variable (`SPRING_PROFILES_ACTIVE=prod` — the `ARG` default is substituted exactly where the builder substitutes it).
+* `-D` before `-jar` becomes a JVM system property. After `-jar` it is an argument to your application, which Spring ignores, so Bootgrade ignores it too.
+* everything after the jar (`CMD`, or a compose `command`) is an application argument.
+* `JAVA_TOOL_OPTIONS` is read the same way, because the JVM turns its `-D` flags into system properties as well.
+
+A compose `command:` replaces the image's `CMD`, and `entrypoint:` replaces its `ENTRYPOINT`; the replaced flags are dropped rather than mixed in.
+
+### When a value only exists at runtime
+
+```
+ENTRYPOINT ["java", "-jar", "/app/app.jar", "--app.feature.mode=${FEATURE_MODE}"]
+```
+
+`${FEATURE_MODE}` is set by the operator, not by the repository. Bootgrade does not invent it. If no other source sets `app.feature.mode`, the key is *runtime-only* and value checks skip it; if a config file does set it, the finding reports the committed value and adds that a deploy-time value also sets the key. A token that is nothing but a reference (`${JAVA_OPTS}`) is reported as a warning, because whatever flags it expands to are not part of the resolved configuration.
 
 ### What that buys you, concretely
 
@@ -148,6 +180,9 @@ Bootgrade does not edit your files. A tool that rewrites YAML loses comments, bl
 ## 8. Limits, stated plainly
 
 * Values behind `${...}` are resolved only from environment sources Bootgrade can read. A secret manager, a Config Server or `spring.config.import` target is not fetched.
+* A `-D` or `--` value that comes from an unresolved reference is marked *runtime-only*; a token that is only a reference (`${JAVA_OPTS}`) is a warning, not a guess. Bootgrade reads flags, it does not execute the shell.
+* `--key value` is read as `key=value` (the intent). Spring itself binds only `--key=value`.
+* Environment on a compose service that is not this application (a `mysql` service's `MYSQL_*`) is not part of the resolved configuration; only a service with a build context, a `java`/`.jar` command, a matching image name, or `SPRING_*` keys counts as the app.
 * Java rules are pattern-based over source text. Precision over recall: a helper that wraps `System.out.println` will not be caught.
 * Kotlin sources are not scanned yet; configuration rules apply normally.
 * YAML anchors, aliases and tags are not expanded. The reader warns instead of guessing.

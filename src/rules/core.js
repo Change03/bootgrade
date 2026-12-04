@@ -12,7 +12,7 @@ const ACTUATOR_EXPOSURE = 'management.endpoints.web.exposure.include';
 
 const SECRET_KEY = /(password|passwd|secret|token|api[-_.]?key|access[-_.]?key|private[-_.]?key|credential)/i;
 
-const PLACEHOLDER = /^(\$\{[^}]+\}|\$[A-Z_]+|<[^>]+>|changeme|change-me|replace.*|example.*|.*(?:YOUR|MY)_[A-Z_]+.*|x{4,}|\*{3,})$/i;
+const PLACEHOLDER = /^(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>|changeme|change-me|replace.*|example.*|.*(?:YOUR|MY)_[A-Z_]+.*|x{4,}|\*{3,})$/i;
 
 const actuatorWildcard = defineConfigRule({
   id: 'BG101',
@@ -90,6 +90,7 @@ spring:
 DB_PASSWORD=<from your secret manager>`,
   check(ctx) {
     const findings = [];
+    const reported = new Set();
     for (const entry of ctx.config.entries.values()) {
       if (entry.layer === 'k8s' || entry.layer === 'env') continue; // deployment secrets, not repo config
       if (!SECRET_KEY.test(entry.path)) continue;
@@ -97,10 +98,32 @@ DB_PASSWORD=<from your secret manager>`,
       if (!value || String(value).trim() === '') continue;
       if (PLACEHOLDER.test(String(value).trim())) continue;
       if (String(value).length < 4) continue;
+      reported.add(`${entry.file}:${entry.key}`);
       findings.push(configFinding(ctx, entry, `Literal credential in \`${entry.path}\` (${entry.file}:${entry.line}).`, {
         evidence: `${entry.path}: ${'*'.repeat(Math.min(12, String(value).length))} (${String(value).length} chars)`,
         fix: plaintextSecret.fix,
       }));
+    }
+    // A password for a database or cache service is not the application's
+    // configuration, so it never reaches the resolved model — but it is still
+    // committed to the repository, and that is worth a finding.
+    for (const service of ctx.services ?? []) {
+      for (const assignment of service.environment ?? []) {
+        if (!SECRET_KEY.test(assignment.name)) continue;
+        const key = normalizeKey(assignment.name);
+        if (reported.has(`${service.file}:${key}`)) continue;
+        const value = String(assignment.value ?? '');
+        if (value.trim() === '' || PLACEHOLDER.test(value.trim()) || value.length < 4) continue;
+        reported.add(`${service.file}:${key}`);
+        findings.push(finding({
+          file: service.file,
+          line: assignment.line,
+          anchor: key,
+          message: `Literal credential in compose service \`${service.name}\` (${service.file}:${assignment.line}).`,
+          evidence: `${assignment.name}: ${'*'.repeat(Math.min(12, value.length))} (${value.length} chars)`,
+          fix: plaintextSecret.fix,
+        }));
+      }
     }
     return findings;
   },

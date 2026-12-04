@@ -7,7 +7,7 @@ This is the free, MIT-licensed core of [Bootgrade](https://hwmich5.gumroad.com/l
 ```console
 $ node bin/bootgrade.js scan --profile prod
 
-bootgrade 1.0.0  · spring-boot 3.5.6  · java 21  · profile prod
+bootgrade 1.1.0  · spring-boot 3.5.6  · java 21  · profile prod
 /Users/you/shop-api
 3 config files · 41 Java files
 
@@ -32,13 +32,15 @@ It does not scan files. It computes what your application will actually run with
 ```
 application.yml            ─┐
 application-prod.yml        ├─ merge (profile wins)  ─┐
-#--- on-profile documents   │                          ├─ env keys from .env,
-.env / compose / ConfigMap ─┘                          │  compose and ConfigMaps win
-                                                       ▼
+#--- on-profile documents   │                          ├─ ENV / .env / compose /
+Dockerfile ENV              │                          │  ConfigMap  → -D → --
+                            ┘                          ▼
                                             effective config → rules
 ```
 
-So when `SPRING_JPA_HIBERNATE_DDL_AUTO=validate` is set in `docker-compose.yml`, the `update` in your base file is not reported — it will not be in effect. And when nothing overrides it, the report says where the value came from and what it replaced.
+So when `SPRING_JPA_HIBERNATE_DDL_AUTO=validate` is set in `docker-compose.yml`, the `update` in your base file is not reported — it will not be in effect. And when the container's
+`ENTRYPOINT ["java", "-jar", "app.jar", "--spring.jpa.show-sql=true"]` turns SQL logging back on, that is reported instead, at the line that does it. A value that only exists at runtime
+(`${DDL_MODE}`) is marked as such instead of guessed.
 
 ## Install and run
 
@@ -88,13 +90,9 @@ Exit codes: `0` pass, `1` gate failed (`--fail-on`), `2` usage error.
 ## Honest limits
 
 * Configuration pulled from `spring.config.import`, a Config Server or a secret manager is not fetched — put those files in the scanned path.
+* A `-D`/`--` value that comes from an unresolved reference is reported as runtime-only, never invented; a token that is only a reference (`${JAVA_OPTS}`) is a warning.
 * Java rules are pattern-based over source text, tuned for precision; an exotic wrapper around `System.out` is not caught.
 * It never prints a secret value; findings show a masked placeholder and the value's length.
-
-## Write-up
-
-Why configuration precedence makes most scanners noisy, and what this one does instead:
-[Your Spring Boot config is wrong for production, and your tests can't see it](https://dev.to/change03/your-spring-boot-config-is-wrong-for-production-and-your-tests-cant-see-it-3kda)
 
 ## Licence
 

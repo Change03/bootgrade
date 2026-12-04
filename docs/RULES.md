@@ -1,6 +1,6 @@
 # Rule catalogue
 
-Bootgrade 1.0.0 ships **58 rules**: 5 critical, 11 high, 19 medium, 19 low, 4 info.
+Bootgrade 1.1.0 ships **58 rules**: 5 critical, 11 high, 19 medium, 19 low, 4 info.
 
 Generated from the registry by `node scripts/gen-rules.mjs` — the table below is exactly what runs.
 

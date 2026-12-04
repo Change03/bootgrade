@@ -27,16 +27,24 @@ export function finding({ file, line, anchor, message, evidence = null, fix = nu
 /**
  * Build a finding for a configuration entry that is in effect for the target
  * profile, including where the value came from and what it replaced.
+ *
+ * When a deploy-time value (`-D`, `--`, an env var) also sets the key but its
+ * value is only known at runtime, the finding says so: the value below is the
+ * one the repository states, not necessarily the one the process will run
+ * with. Bootgrade does not invent the runtime value.
  */
 export function configFinding(ctx, entry, message, { fix = null, evidence = null } = {}) {
-  const provenance = entry.overridden.length
+  const provenance = !entry.shadowed && entry.overridden.length
     ? ` (overrides ${entry.overridden.map((item) => `${item.file}:${item.line}`).join(', ')})`
+    : '';
+  const shadow = entry.shadowed
+    ? ` (also set at deploy time by ${(entry.dynamicOverrides ?? []).map((item) => `${item.file}:${item.line}`).join(', ')}, value not statically resolvable)`
     : '';
   return finding({
     file: entry.file,
     line: entry.line,
     anchor: entry.key,
-    message: `${message}${provenance}`,
+    message: `${message}${provenance}${shadow}`,
     evidence: evidence ?? `${entry.path}: ${formatValue(entry.value)}`,
     fix,
   });
@@ -82,6 +90,9 @@ export function defineConfigRule({ id, title, severity, category, tier, why, ref
       for (const propertyKey of propertyKeys) {
         const entry = ctx.config.get(propertyKey);
         if (!entry) continue;
+        // The key is set, but only by a value that exists at runtime. Say
+        // nothing rather than judge a value we cannot read.
+        if (entry.dynamic) continue;
         if (!test(entry.value, entry, ctx)) continue;
         findings.push(configFinding(ctx, entry, message(entry.value, entry, ctx), { fix }));
       }
