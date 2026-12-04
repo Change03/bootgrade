@@ -91,6 +91,11 @@ Exit codes: `0` pass, `1` gate failed (`--fail-on`), `2` usage error.
 * Java rules are pattern-based over source text, tuned for precision; an exotic wrapper around `System.out` is not caught.
 * It never prints a secret value; findings show a masked placeholder and the value's length.
 
+## Write-up
+
+Why configuration precedence makes most scanners noisy, and what this one does instead:
+[Your Spring Boot config is wrong for production, and your tests can't see it](https://dev.to/change03/your-spring-boot-config-is-wrong-for-production-and-your-tests-cant-see-it-3kda)
+
 ## Licence
 
 MIT — see [LICENSE](./LICENSE). The Pro build is sold separately under a commercial licence.
